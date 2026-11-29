@@ -1,0 +1,24 @@
+{
+  "configurations": [
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:alttab}",
+      "name": "Debug TabSwitch",
+      "target": "TabSwitch",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug TabSwitch"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder:alttab}",
+      "name": "Release TabSwitch",
+      "target": "TabSwitch",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release TabSwitch"
+    }
+  ]
+}

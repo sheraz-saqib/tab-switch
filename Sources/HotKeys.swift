@@ -1,4 +1,7 @@
 import AppKit
+import os
+
+let log = Logger(subsystem: "com.sheraz.tabswitch", category: "keys")
 
 // ponytail: ANSI keycodes; letter actions follow QWERTY positions on other layouts.
 enum K {
@@ -10,6 +13,8 @@ enum K {
 /// Session event tap: sees every key before apps do; swallows keys while the switcher is open.
 final class HotKeys {
     private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    private var watchdog: Timer?
     private let sw: Switcher
 
     init(_ sw: Switcher) { self.sw = sw }
@@ -23,17 +28,47 @@ final class HotKeys {
             Unmanaged<HotKeys>.fromOpaque(refcon!).takeUnretainedValue().handle(type, event)
         }, userInfo: Unmanaged.passUnretained(self).toOpaque())
         guard let tap else { return false }
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+        source = CFMachPortCreateRunLoopSource(nil, tap, 0)
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
+        if watchdog == nil {
+            let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.check() }
+            RunLoop.main.add(t, forMode: .common)
+            watchdog = t
+        }
         return true
+    }
+
+    /// macOS can disable a tap without the callback ever being told, and then the hotkey silently does
+    /// nothing (with ⌘ as the modifier the system ⌘⇥ is off too, so nothing shows at all). Re-arm it.
+    private func check() {
+        guard let tap else { return }
+        if !CFMachPortIsValid(tap) {
+            log.error("event tap invalidated, recreating")
+            if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+            self.tap = nil
+            source = nil
+            start()
+        } else if !CGEvent.tapIsEnabled(tap: tap) {
+            log.error("event tap found disabled, re-enabling")
+            CGEvent.tapEnable(tap: tap, enable: true)
+        }
+        commitIfModifierUp()
+    }
+
+    /// The modifier release may have been dropped (tap off): don't leave the switcher open, swallowing keys.
+    private func commitIfModifierUp() {
+        guard sw.isOpen, !sw.sticky, !CGEventSource.flagsState(.combinedSessionState).contains(Prefs.modifier) else { return }
+        log.error("switcher open with modifier released, committing")
+        sw.commit()
     }
 
     private func handle(_ type: CGEventType, _ e: CGEvent) -> Unmanaged<CGEvent>? {
         let pass = Unmanaged.passUnretained(e)
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            log.error("event tap disabled by system (type \(type.rawValue)), re-enabling")
             if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
-            // The modifier release may have been dropped while the tap was off: don't leave the switcher stuck open.
-            if sw.isOpen && !sw.sticky && !CGEventSource.flagsState(.combinedSessionState).contains(Prefs.modifier) { sw.commit() }
+            commitIfModifierUp()
             return pass
         }
         let mod = Prefs.modifier
