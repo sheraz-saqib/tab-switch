@@ -75,7 +75,7 @@ final class HotKeys {
         defer { lastTrigger = now }
         guard now - lastTrigger > 0.03 else { return } // the same press seen by both the hot key and the tap
         if sw.isOpen { sw.move(back ? -1 : 1); return }
-        log.notice("open via \(via)")
+        log.notice("open via \(via, privacy: .public)")
         sw.open(currentApp: currentApp)
         releasePoll?.invalidate()
         let t = Timer(timeInterval: 0.03, repeats: true) { [weak self] t in
