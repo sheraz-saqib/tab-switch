@@ -54,8 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         status.menu = menu
 
         applyCmdTab()
-        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { _ in
+        NotificationCenter.default.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
             applyCmdTab()
+            self?.hotkeys.registerHotKeys()
         }
 
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }

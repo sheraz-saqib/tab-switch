@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import os
 
 let log = Logger(subsystem: "com.sheraz.tabswitch", category: "keys")
@@ -10,11 +11,16 @@ enum K {
     static let w = 13, m = 46, q = 12, h = 4, f = 3, s = 1
 }
 
-/// Session event tap: sees every key before apps do; swallows keys while the switcher is open.
+/// The switcher shortcut is a Carbon hot key: WindowServer delivers those even while another app holds
+/// Secure Input (password fields, some terminals/Electron apps), which blinds every event tap.
+/// The session event tap handles the keys inside an open switcher; modifier release is polled because
+/// a blinded tap also misses flagsChanged.
 final class HotKeys {
     private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
-    private var watchdog: Timer?
+    private var hotKeys: [EventHotKeyRef] = []
+    private var handlerInstalled = false
+    private var releasePoll: Timer?
+    private var lastTrigger = 0.0
     private let sw: Switcher
 
     init(_ sw: Switcher) { self.sw = sw }
@@ -28,38 +34,60 @@ final class HotKeys {
             Unmanaged<HotKeys>.fromOpaque(refcon!).takeUnretainedValue().handle(type, event)
         }, userInfo: Unmanaged.passUnretained(self).toOpaque())
         guard let tap else { return false }
-        source = CFMachPortCreateRunLoopSource(nil, tap, 0)
-        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
         CGEvent.tapEnable(tap: tap, enable: true)
-        if watchdog == nil {
-            let t = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.check() }
-            RunLoop.main.add(t, forMode: .common)
-            watchdog = t
-        }
+        registerHotKeys()
         return true
     }
 
-    /// macOS can disable a tap without the callback ever being told, and then the hotkey silently does
-    /// nothing (with ⌘ as the modifier the system ⌘⇥ is off too, so nothing shows at all). Re-arm it.
-    private func check() {
-        guard let tap else { return }
-        if !CFMachPortIsValid(tap) {
-            log.error("event tap invalidated, recreating")
-            if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
-            self.tap = nil
-            source = nil
-            start()
-        } else if !CGEvent.tapIsEnabled(tap: tap) {
-            log.error("event tap found disabled, re-enabling")
-            CGEvent.tapEnable(tap: tap, enable: true)
+    /// (Re)binds modifier+Tab / modifier+` to the current prefs. Call again when prefs change.
+    func registerHotKeys() {
+        guard tap != nil else { return }
+        if !handlerInstalled {
+            var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            InstallEventHandler(GetApplicationEventTarget(), { _, event, me in
+                var id = EventHotKeyID()
+                GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                  nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+                Unmanaged<HotKeys>.fromOpaque(me!).takeUnretainedValue()
+                    .trigger(back: id.id % 2 == 0, currentApp: id.id > 2, via: "hotkey")
+                return noErr
+            }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
+            handlerInstalled = true
         }
-        commitIfModifierUp()
+        hotKeys.forEach { UnregisterEventHotKey($0) }
+        hotKeys = []
+        let mod: Int = switch Prefs.modifierName { case "command": cmdKey; case "control": controlKey; default: optionKey }
+        // id: 1 tab, 2 shift-tab, 3 grave, 4 shift-grave (odd = forward, > 2 = current app only)
+        var keys = [(kVK_Tab, mod, 1), (kVK_Tab, mod | shiftKey, 2)]
+        if Prefs.sameApp { keys += [(kVK_ANSI_Grave, mod, 3), (kVK_ANSI_Grave, mod | shiftKey, 4)] }
+        for (code, mods, id) in keys {
+            var ref: EventHotKeyRef?
+            // Fails for ⌥-only combos on macOS 15+; the event tap still handles those (outside Secure Input).
+            let err = RegisterEventHotKey(UInt32(code), UInt32(mods), EventHotKeyID(signature: 0x54425357, id: UInt32(id)),
+                                          GetApplicationEventTarget(), 0, &ref)
+            if err == noErr, let ref { hotKeys.append(ref) } else { log.error("RegisterEventHotKey \(id) failed: \(err)") }
+        }
     }
 
-    /// The modifier release may have been dropped (tap off): don't leave the switcher open, swallowing keys.
+    private func trigger(back: Bool, currentApp: Bool, via: String) {
+        let now = ProcessInfo.processInfo.systemUptime
+        defer { lastTrigger = now }
+        guard now - lastTrigger > 0.03 else { return } // the same press seen by both the hot key and the tap
+        if sw.isOpen { sw.move(back ? -1 : 1); return }
+        log.notice("open via \(via)")
+        sw.open(currentApp: currentApp)
+        releasePoll?.invalidate()
+        let t = Timer(timeInterval: 0.03, repeats: true) { [weak self] t in
+            guard let self, self.sw.isOpen else { t.invalidate(); return }
+            self.commitIfModifierUp()
+        }
+        RunLoop.main.add(t, forMode: .common)
+        releasePoll = t
+    }
+
     private func commitIfModifierUp() {
         guard sw.isOpen, !sw.sticky, !CGEventSource.flagsState(.combinedSessionState).contains(Prefs.modifier) else { return }
-        log.error("switcher open with modifier released, committing")
         sw.commit()
     }
 
@@ -81,10 +109,9 @@ final class HotKeys {
             if sw.isOpen && !held && !sw.sticky { sw.commit() }
             return pass
         case .keyDown:
-            let trigger = code == K.tab || (code == K.grave && Prefs.sameApp)
-            if trigger && held && e.flags.intersection(others).isEmpty {
-                if sw.isOpen { sw.move(e.flags.contains(.maskShift) ? -1 : 1) }
-                else { sw.open(currentApp: code == K.grave) }
+            let isTrigger = code == K.tab || (code == K.grave && Prefs.sameApp)
+            if isTrigger && held && e.flags.intersection(others).isEmpty {
+                trigger(back: e.flags.contains(.maskShift), currentApp: code == K.grave, via: "tap")
                 return nil
             }
             guard sw.isOpen else { return pass }
